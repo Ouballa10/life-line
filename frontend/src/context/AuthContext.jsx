@@ -1,0 +1,327 @@
+import { createContext, startTransition, useEffect, useMemo, useRef, useState } from "react";
+import { onAuthStateChanged } from "firebase/auth";
+import { useLocalStorage } from "../hooks/useLocalStorage.js";
+import { auth, isFirebaseConfigured } from "../services/firebase.js";
+import {
+  clearCurrentSession,
+  getCurrentSession,
+  getStoredGoogleProfile,
+  loginUser,
+  loginGoogle as loginWithGooglePopup,
+  logoutGoogle,
+  registerUser,
+  saveGoogleProfile,
+  syncFirebaseSession,
+  syncGoogleSession,
+} from "../services/authService.js";
+import { getProfile as fetchProfile, updateProfile as persistProfile } from "../services/profileService.js";
+import { AUTH_PROVIDERS, STORAGE_KEYS } from "../utils/constants.js";
+
+export const AuthContext = createContext(null);
+
+function isFirebaseSessionProvider(provider) {
+  return [AUTH_PROVIDERS.firebase, AUTH_PROVIDERS.google].includes(provider);
+}
+
+export function AuthProvider({ children }) {
+  const [storedSession, setStoredSession] = useLocalStorage(
+    STORAGE_KEYS.authSession,
+    getCurrentSession()
+  );
+  const [isLoading, setIsLoading] = useState(Boolean(storedSession?.token && !storedSession?.user));
+  const hydratedTokenRef = useRef("");
+  const storedSessionRef = useRef(storedSession);
+
+  useEffect(() => {
+    storedSessionRef.current = storedSession;
+  }, [storedSession]);
+
+  function waitForFirebaseUser(timeoutMs = 2500) {
+    if (!auth) {
+      return Promise.resolve(null);
+    }
+
+    if (auth.currentUser) {
+      return Promise.resolve(auth.currentUser);
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let unsubscribe = () => {};
+      const timeoutId = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          unsubscribe();
+          resolve(auth.currentUser || null);
+        }
+      }, timeoutMs);
+
+      unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        window.clearTimeout(timeoutId);
+        unsubscribe();
+        resolve(firebaseUser || auth.currentUser || null);
+      });
+    });
+  }
+
+  async function getSessionToken() {
+    const session = storedSessionRef.current;
+
+    if (!session?.token) {
+      return "";
+    }
+
+    if (!isFirebaseSessionProvider(session?.authProvider)) {
+      return session.token;
+    }
+
+    const firebaseUser = auth?.currentUser || (await waitForFirebaseUser());
+
+    if (!firebaseUser) {
+      return session.token;
+    }
+
+    return firebaseUser.getIdToken(true);
+  }
+
+  useEffect(() => {
+    if (!storedSession?.user) {
+      return;
+    }
+
+    saveGoogleProfile(storedSession.user);
+  }, [storedSession?.user]);
+
+  useEffect(() => {
+    const currentToken = storedSession?.token || "";
+    const currentProvider = storedSession?.authProvider || AUTH_PROVIDERS.backend;
+
+    if (
+      !currentToken ||
+      currentProvider !== AUTH_PROVIDERS.backend ||
+      hydratedTokenRef.current === currentToken
+    ) {
+      return;
+    }
+
+    hydratedTokenRef.current = currentToken;
+    setIsLoading(true);
+
+    fetchProfile(currentToken)
+      .then((user) => {
+        startTransition(() => {
+          setStoredSession((current) => (current ? { ...current, user } : current));
+        });
+      })
+      .catch(() => {
+        clearCurrentSession();
+        startTransition(() => {
+          setStoredSession(null);
+        });
+      })
+      .finally(() => {
+        setIsLoading(false);
+      });
+  }, [setStoredSession, storedSession?.token]);
+
+  useEffect(() => {
+    if (
+      !isFirebaseConfigured ||
+      !auth ||
+      ![AUTH_PROVIDERS.firebase, AUTH_PROVIDERS.google].includes(storedSession?.authProvider)
+    ) {
+      return undefined;
+    }
+
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (!firebaseUser) {
+        setIsLoading(false);
+        return;
+      }
+
+      setIsLoading(true);
+
+      try {
+        const currentSession = storedSessionRef.current || {};
+        const syncSession =
+          currentSession?.authProvider === AUTH_PROVIDERS.google
+            ? syncGoogleSession
+            : syncFirebaseSession;
+        const session = await syncSession(firebaseUser, {
+          ...(getStoredGoogleProfile(firebaseUser) || {}),
+          ...(currentSession?.user || {}),
+        });
+        const authProvider = session.authProvider || currentSession?.authProvider;
+
+        startTransition(() => {
+          setStoredSession((current) => ({
+            ...(current || {}),
+            ...session,
+            user: {
+              ...(current?.user || {}),
+              ...session.user,
+              authProvider,
+            },
+            authProvider,
+          }));
+        });
+      } catch {
+        setIsLoading(false);
+      } finally {
+        setIsLoading(false);
+      }
+    });
+
+    return unsubscribe;
+  }, [setStoredSession, storedSession?.authProvider]);
+
+  async function login(formValues) {
+    setIsLoading(true);
+
+    try {
+      const session = await loginUser(formValues);
+      startTransition(() => {
+        setStoredSession(session);
+      });
+      return session.user;
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  async function register(formValues) {
+    setIsLoading(true);
+
+    try {
+      const session = await registerUser(formValues);
+      startTransition(() => {
+        setStoredSession(session);
+      });
+      return session.user;
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  async function loginGoogle() {
+    setIsLoading(true);
+
+    try {
+      const session = await loginWithGooglePopup();
+      startTransition(() => {
+        setStoredSession(session);
+      });
+      return session.user;
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  async function updateProfile(updates) {
+    if (!storedSession?.token) {
+      throw new Error("You must be connected to update the profile.");
+    }
+
+    setIsLoading(true);
+
+    try {
+      const isFirebaseProvider = isFirebaseSessionProvider(storedSession?.authProvider);
+      const nextToken = await getSessionToken();
+      const user = await persistProfile(nextToken, updates);
+      const nextUser =
+        isFirebaseProvider
+          ? {
+              ...(storedSession.user || {}),
+              ...user,
+              authProvider: storedSession?.authProvider,
+            }
+          : user;
+
+      if (isFirebaseProvider) {
+        saveGoogleProfile(nextUser);
+      }
+
+      startTransition(() => {
+        setStoredSession((current) =>
+          current
+            ? {
+                ...current,
+                token: nextToken,
+                user: nextUser,
+              }
+            : current
+        );
+      });
+      return nextUser;
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  async function refreshProfile() {
+    if (!storedSession?.token) {
+      return null;
+    }
+
+    const isFirebaseProvider = isFirebaseSessionProvider(storedSession?.authProvider);
+    const nextToken = await getSessionToken();
+    const user = await fetchProfile(nextToken);
+    const nextUser =
+      isFirebaseProvider
+        ? {
+            ...(storedSession.user || {}),
+            ...user,
+            authProvider: storedSession?.authProvider,
+          }
+        : user;
+
+    if (isFirebaseProvider) {
+      saveGoogleProfile(nextUser);
+    }
+
+    startTransition(() => {
+      setStoredSession((current) =>
+        current
+          ? {
+              ...current,
+              token: nextToken,
+              user: nextUser,
+            }
+          : current
+      );
+    });
+    return nextUser;
+  }
+
+  async function logout() {
+    if (isFirebaseSessionProvider(storedSession?.authProvider)) {
+      await logoutGoogle();
+    }
+
+    clearCurrentSession();
+    setStoredSession(null);
+  }
+
+  const value = useMemo(
+    () => ({
+      user: storedSession?.user || null,
+      token: storedSession?.token || "",
+      isAuthenticated: Boolean(storedSession?.token),
+      isLoading,
+      login,
+      loginGoogle,
+      register,
+      updateProfile,
+      refreshProfile,
+      logout,
+    }),
+    [isLoading, storedSession?.token, storedSession?.user]
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
